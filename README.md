@@ -1,94 +1,122 @@
-# Minecraft 模組繁體中文資源包自動建置工具
+# Minecraft 模組繁體中文資源包建置工具
 
-## 1. 專案目標
-使用 **Python** 建立一套自動化工具，從指定的 Minecraft 模組資料夾（`.jar` 檔）中以**唯讀方式**擷取本地化語言檔（`assets/<namespace>/lang/*.json`），依序執行繁體中文檢查、簡繁轉換（`OpenCC` `s2twp`）、缺漏比對與**隔離式翻譯介面**，最終輸出符合 Minecraft 資源包規範的目錄結構與 `build.log`。
+從 Minecraft 模組 `.jar` 唯讀擷取語言檔，檢查繁體中文翻譯完整性、將簡體中文轉為台灣繁體，並產生可使用的資源包。待翻譯項目會先暫存，讓使用者確認統計後再選擇呼叫 Gemini API，或匯出清單供手動處理。
 
-本階段優先完成：
-1. 核心檔案掃描、副本輸出、完整性檢查、簡繁轉換。
-2. 翻譯模組獨立隔離（`translator.py`），先以「打標記回傳」作為 Mock/Stub 完成單元測試，暫不綁定特定雲端或本機 LLM。
-3. 簡易桌面操作介面（GUI，建議 `tkinter`），支援選擇模組資料夾、輸出資料夾與 Minecraft 版本對應之 `pack_format`。
+## 功能
 
----
+- 掃描指定資料夾第一層的 `.jar` 檔案，依封存檔內的 `assets/<namespace>/lang/` 路徑辨識語言檔；同一個 `.jar` 可處理多個 namespace。
+- 不修改來源 `.jar`，並驗證 namespace 以避免不安全路徑。
+- 依序使用 `zh_tw.json`、`zh_cn.json`、`en_us.json` 作為翻譯來源。`zh_cn` 使用 OpenCC `s2twp` 轉換；缺少的翻譯暫存至翻譯階段。
+- 以鍵集合差異、空值、英文原文候選及格式碼／佔位符檢查完整性，不只比較條目數量。
+- 翻譯前顯示待翻譯條目數、跨模組去重後筆數、英文單詞數、字元數及預估批次與等待時間。
+- Gemini 翻譯支援分批、字元數限制、跨模組重複字串去重、批次間隔、重試與取消；使用數字 ID 和本地化字串的緊湊格式送出，完成後還原原始鍵名。
+- 也提供不呼叫外部 API 的標記 Stub 模式，以及匯出待翻譯清單的跳過模式。
+- 分別記錄主流程、簡繁轉換及翻譯／API 用量。
 
-## 2. 建議專案結構
+## 環境需求與安裝
+
+- Python 3.10 或更新版本
+- OpenCC 簡繁轉換套件（專案需求檔會安裝）
+
+在 Windows PowerShell 執行：
+
+```powershell
+cd .\mc_zh_tw_packager
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+## 啟動桌面介面
+
+在 `mc_zh_tw_packager` 資料夾中執行：
+
+```powershell
+python -m src.main
+```
+
+也可以使用 `python -m src.main --gui` 明確啟動 GUI。操作順序：
+
+1. 選擇包含 `.jar` 的模組資料夾及輸出資料夾，設定 Minecraft 版本與 `pack_format`。版本預設對照表位於 `config/pack_formats.json`，也可手動覆寫格式值。
+2. 按「開始掃描與繁簡轉換」。掃描期間不呼叫翻譯 API；完成後介面會顯示待翻譯統計。
+3. 選擇「開始翻譯（Gemini API）」或「跳過翻譯（輸出待翻清單）」。Gemini 模式可設定模型、每批筆數、單批字元上限、批次間隔、跨模組去重及選填的任務風格描述。
+
+GUI 的 Gemini API 金鑰欄位只在程式執行期間保留於記憶體，視窗關閉時清除，不寫入輸出檔案或紀錄檔。若不希望傳送翻譯資料至雲端，請選擇跳過翻譯。
+
+## 命令列使用
+
+以下範例均在 `mc_zh_tw_packager` 資料夾中執行。掃描、轉換及翻譯（預設為標記 Stub）：
+
+```powershell
+python -m src.main --mods-dir "C:\Minecraft\mods" --output-dir "C:\Minecraft\resourcepacks\zh_tw" --mc-version 1.21.1
+```
+
+可用 `--pack-format` 覆寫版本對照值。`--mode` 可選：
+
+- `stub`：預設模式，不呼叫外部 API，將待翻譯文字加上 `[TODO_TW]` 標記。
+- `skip`：不執行翻譯，輸出未翻譯清單。
+- `gemini`：使用 Gemini API 翻譯。
+
+Gemini API 金鑰請透過環境變數提供，不要寫入程式碼或放在命令列參數中：
+
+```powershell
+$env:GEMINI_API_KEY = "<your-gemini-api-key>"
+python -m src.main --mods-dir "C:\Minecraft\mods" --output-dir "C:\Minecraft\resourcepacks\zh_tw" --mc-version 1.21.1 --mode gemini
+```
+
+常用參數：
+
+| 參數 | 說明 | 預設值 |
+| --- | --- | --- |
+| `--mc-version` | Minecraft 版本，依 `config/pack_formats.json` 取得格式值 | `1.21.1` |
+| `--pack-format` | 手動指定正整數格式值，優先於版本設定 | — |
+| `--description` | `pack.mcmeta` 的資源包說明 | 專案預設說明 |
+| `--batch-size` | 每批最大條目數 | `40` |
+| `--max-batch-chars` | Gemini 每批最大來源文字字元數 | `3000` |
+| `--request-interval` | Gemini 批次間等待秒數 | `4.0` |
+| `--gemini-model` | Gemini 模型名稱 | `gemini-3.5-flash-lite` |
+| `--gemini-api-key-env` | 存放 API 金鑰的環境變數名稱 | `GEMINI_API_KEY` |
+| `--prompt-note` | 補充翻譯任務描述或風格指引 | 空白 |
+| `--deduplicate` / `--no-deduplicate` | 是否跨模組重複字串去重 | Gemini 開啟、Stub 關閉 |
+
+查看完整選項：
+
+```powershell
+python -m src.main --help
+```
+
+## 輸出內容
+
+輸出資料夾會包含資源包描述、處理紀錄，以及已完成或已轉換的語言檔：
 
 ```text
-mc_zh_tw_packager/
-├── pyproject.toml / requirements.txt
-├── config/
-│   └── pack_formats.json              # Minecraft 版本 -> pack_format 對照表
-├── src/
-│   ├── __init__.py
-│   ├── main.py                        # CLI 入口與 GUI 啟動入口
-│   ├── gui.py                         # 簡易操作介面 (tkinter)
-│   ├── scanner.py                     # .jar 唯讀掃描、解析真實 namespace 與 lang 路徑
-│   ├── checker.py                     # 鍵集合比對、空值/未翻偵測、格式碼保護檢查
-│   ├── translator.py                  # 隔離的翻譯介面（含 Mock/標記回傳實作、未來可替換 LLM）
-│   ├── packer.py                      # pack.mcmeta 產生、副本寫入、build.log 紀錄
-│   └── pipeline.py                    # 串接 5-1 ~ 5-4 流程的主控管線
-└── tests/
-    ├── test_scanner.py
-    ├── test_checker.py
-    ├── test_translator_stub.py
-    └── test_pipeline.py
-
+<output-dir>/
+├── pack.mcmeta
+├── build.log
+├── conversion.log
+├── translation.log
+├── untranslated_entries.json   # 僅跳過翻譯時輸出
+└── assets/
+    └── <namespace>/
+        └── lang/
+            └── zh_tw.json
 ```
 
----
+跳過翻譯時，`untranslated_entries.json` 會列出待翻譯項目及統計資料，方便人工或其他工具後續處理。對於只有英文檔的 namespace，跳過時不會輸出全英文的 `zh_tw.json`；有現存繁體檔或簡體轉換結果的 namespace 則保留已處理的基礎內容。
 
-## 3. 核心設計與防呆要求
+- `build.log`：掃描、namespace 狀態、跳過原因及整體摘要。
+- `conversion.log`：簡體轉繁體的轉換作業與結果。
+- `translation.log`：翻譯、跳過清單、格式警告及 Gemini API 用量。
 
-### 3.1 唯讀安全與副本原則
+Gemini API 回應若包含用量資料，紀錄會列出每批及累計輸入／輸出 Token；剩餘配額僅在 API 回應提供相關標頭時可記錄，否則請至 Google AI Studio 查看。API 金鑰不應出現在任何輸出或紀錄中。
 
-* 全程使用 `zipfile.ZipFile(jar_path, "r")` 開啟 `.jar`，**絕不修改或回寫原始模組檔**。
-* 所有輸出皆寫入 `[輸出結果資料夾]/assets/<namespace>/lang/zh_tw.json`。
-* 每次執行建立/更新 `[輸出結果資料夾]/build.log`（UTF-8），記錄處理狀態、跳過原因、缺漏鍵數與例外堆疊。
+## 測試
 
-### 3.2 模組 ID（Namespace）解析
+在 `mc_zh_tw_packager` 資料夾安裝開發相依套件後執行：
 
-* **不可只靠 `.jar` 檔名猜測**。
-* 掃描封存檔內符合 `^assets/([^/]+)/lang/(en_us|zh_cn|zh_tw)\.json$` 的路徑，以擷取到的 `<namespace>` 為準。
-* 若同一 `.jar` 包含多個 `<namespace>`，各自獨立處理並輸出到對應路徑。
-
-### 3.3 翻譯完整性檢查（不可只看數量）
-
-實作 `checker.py` 時，需同時檢查：
-
-1. **鍵集合差異**：`missing_keys = set(en_data.keys()) - set(zh_data.keys())`（避免「缺 1 個新 key、多 1 個舊 key」導致總數相同而誤判完整）。
-2. **無效值偵測**：值為 `None`、空字串 `""`、純空白，或（在 `zh_cn` 轉 `zh_tw` / `zh_tw` 檢查時）仍與 `en_us` 完全相同且非合理專有名詞/代碼的條目，列為待補翻候選。
-3. **格式碼與佔位符保護**：提供 helper 函式擷取/驗證 `%s`、`%1$s`、`%d`、`{0}`、`§[0-9a-fk-or]`、`\n` 等標記，確保翻譯或替換後不破壞格式。
-
-### 3.4 狀態機流程（5-1 ～ 5-4）
-
-針對每個 `<namespace>`：
-
-* **5-1 有 `zh_tw.json`**：讀取副本 → 與 `en_us.json` 做完整性檢查 → 完整則完成；不完整則抓出缺漏/待補項目，呼叫 `translator.py` 補齊後寫出。
-* **5-2 無 `zh_tw.json`，有 `zh_cn.json`**：讀取副本 → 先以 `OpenCC("s2twp")` 轉為繁體寫入目標 `zh_tw.json` 結構 → 再與 `en_us.json` 比對缺漏項目 → 若不完整則呼叫 `translator.py` 補齊。
-* **5-3 無中文檔，有 `en_us.json`**：以 `en_us.json` 為底建立待翻字典 → 呼叫 `translator.py` 產生 `zh_tw.json`。
-* **5-4 無上述檔案或發生例外**：記錄詳細原因至 `build.log`，跳過該 `<namespace>` 或 `.jar`，不中斷整批流程。
-
-### 3.5 隔離式翻譯腳本（`translator.py`）
-
-* 定義統一介面（例如 `Protocol` 或抽象基底類別 `BaseTranslator`）：
-```python
-def translate_entries(
-    entries: dict[str, str],
-    context: dict[str, str] | None = None,
-) -> dict[str, str]:
-    ...
-
+```powershell
+python -m pip install -e ".[dev]"
+python -m pytest
 ```
 
-
-* **本階段預設實作 `MarkerStubTranslator`**：將每個值加上明確標記後回傳（例如 `[MOCK_ZH_TW] <value>` 或保留佔位符並加上 `[TODO_TW]` 前綴），**不呼叫任何外部 API**，方便驗證分批呼叫、鍵值對應與單元測試。
-* 預留分批切塊（batch size）與錯誤降級鉤子，未來接入 Gemini API 或 Ollama 時只需替換實作類別。
-
-### 3.6 簡易操作介面（`gui.py`）
-
-使用 `tkinter` 提供最小可行介面（MVP）：
-
-* **指定模組資料夾**：文字框 + 「瀏覽」按鈕。
-* **輸出結果資料夾**：文字框 + 「瀏覽」按鈕。
-* **Minecraft 版本選擇**：下拉選單（從 `config/pack_formats.json` 載入，例如 `1.20.1`、`1.20.2`、`1.20.4`、`1.21`、`1.21.1`、`1.21.4` 等，並顯示對應 `pack_format`；同時允許手動覆寫數值）。
-* **操作按鈕**：「開始處理」、「開啟輸出資料夾」、「查看 Log」。
-* **執行回饋**：唯讀進度文字區 / 進度條（使用背景執行緒避免 GUI 凍結）。
+Gemini API 測試使用模擬 HTTP 回應，不需要實際 API 金鑰或網路呼叫。
