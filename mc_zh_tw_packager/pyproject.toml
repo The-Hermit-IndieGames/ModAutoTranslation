@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mc-zh-tw-packager"
+version = "0.1.0"
+description = "Minecraft 模組繁體中文資源包自動建置工具（唯讀掃描、完整性檢查、簡繁轉換與隔離翻譯介面）"
+requires-python = ">=3.10"
+dependencies = [
+    "opencc-python-reimplemented>=0.1.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

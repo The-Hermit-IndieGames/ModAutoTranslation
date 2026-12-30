@@ -1,0 +1,14 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local credentials and generated logs
+.env
+.env.*
+!.env.example
+*.log
+
+# Local planning document; keep the file on disk but out of Git
+/本地化語言檔抽取.md

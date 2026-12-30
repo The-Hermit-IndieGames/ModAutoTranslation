@@ -1,0 +1,5 @@
+# 簡繁轉換套件（純 Python 實作，支援 Python 3.10+）
+opencc-python-reimplemented>=0.1.7
+
+# 選用：單元測試執行器（本專案測試亦支援標準庫 unittest 直接執行）
+# pytest>=8.0
