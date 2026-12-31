@@ -23,20 +23,23 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+import json
 import re
 import time
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 from src.checker import (
     FORMAT_TOKEN_PATTERN,
     IntegrityReport,
     check_translation_integrity,
     detect_invalid_value,
+    should_ignore_identical_to_english,
     validate_format_tokens,
 )
 from src.packer import (
     BuildLogger,
     DEFAULT_PACK_DESCRIPTION,
+    resolve_safe_output_path,
     write_lang_file,
     write_pack_mcmeta,
     write_untranslated_list,
@@ -93,11 +96,51 @@ def _convert_preserving_format_tokens(text: str, converter_fn: Callable[[str], s
     return "".join(parts)
 
 
-class OpenCCConverter:
-    """封裝 `OpenCC("s2twp")` 的簡繁轉換器（支援保留格式碼／佔位符）。"""
+def build_custom_rules_pattern(rules: Mapping[str, str]) -> re.Pattern[str] | None:
+    """依來源詞長度由長至短建構單趟正規表示式，避免規則相互覆寫。"""
+    valid_keys = sorted((key for key in rules if key), key=len, reverse=True)
+    if not valid_keys:
+        return None
+    return re.compile("|".join(re.escape(key) for key in valid_keys))
 
-    def __init__(self, profile: str = "s2twp") -> None:
+
+def apply_custom_conversion_rules(
+    text: str,
+    rules: Mapping[str, str],
+    compiled_pattern: re.Pattern[str] | None = None,
+) -> tuple[str, int]:
+    """在保護格式碼的前提下套用自訂簡繁轉換替換規則，回傳 `(轉換後文字, 替換次數)`。"""
+    if not rules:
+        return text, 0
+    pattern = compiled_pattern if compiled_pattern is not None else build_custom_rules_pattern(rules)
+    if pattern is None:
+        return text, 0
+
+    replace_count = 0
+
+    def _replace_segment(segment: str) -> str:
+        nonlocal replace_count
+        converted_segment, count = pattern.subn(lambda match: rules[match.group(0)], segment)
+        replace_count += count
+        return converted_segment
+
+    return _convert_preserving_format_tokens(text, _replace_segment), replace_count
+
+
+class OpenCCConverter:
+    """封裝 `OpenCC("s2twp")` 的簡繁轉換器（支援保留格式碼與自訂詞彙替換規則）。"""
+
+    def __init__(
+        self,
+        profile: str = "s2twp",
+        *,
+        custom_rules: Mapping[str, str] | None = None,
+    ) -> None:
         self.profile = profile
+        self.custom_rules: dict[str, str] = (
+            {str(k): str(v) for k, v in custom_rules.items() if k} if custom_rules else {}
+        )
+        self._custom_pattern = build_custom_rules_pattern(self.custom_rules)
         try:
             from opencc import OpenCC  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -108,8 +151,13 @@ class OpenCCConverter:
         self._engine = OpenCC(profile)
 
     def convert(self, text: str) -> str:
-        """以 OpenCC `s2twp` 轉換文字，並保護格式碼與佔位符。"""
-        return _convert_preserving_format_tokens(text, self._engine.convert)
+        """以 OpenCC `s2twp` 轉換文字，並保護格式碼與套用自訂規則。"""
+        converted = _convert_preserving_format_tokens(text, self._engine.convert)
+        if self.custom_rules:
+            converted, _ = apply_custom_conversion_rules(
+                converted, self.custom_rules, self._custom_pattern
+            )
+        return converted
 
 
 def count_words(text: str) -> int:
@@ -119,7 +167,7 @@ def count_words(text: str) -> int:
 
 
 class NamespaceStatus(str, Enum):
-    """狀態機 5-1 ～ 5-4 處理狀態。"""
+    """狀態機 5-1 ～ 5-4 與更新模式處理狀態。"""
 
     ST_5_1_COMPLETE = "5-1_complete"
     ST_5_1_PATCHED = "5-1_patched"
@@ -129,6 +177,9 @@ class NamespaceStatus(str, Enum):
     ST_5_2_CONVERTED_SKIPPED_TRANSLATION = "5-2_converted_skipped_translation"
     ST_5_3_TRANSLATED_FROM_EN = "5-3_translated_from_en"
     ST_5_3_SKIPPED_TRANSLATION = "5-3_skipped_translation"
+    ST_UPDATE_REUSED = "update_reused_complete"
+    ST_UPDATE_PATCHED = "update_reused_patched"
+    ST_UPDATE_SKIPPED_TRANSLATION = "update_reused_skipped_translation"
     ST_5_4_SKIPPED = "5-4_skipped"
 
 
@@ -197,7 +248,7 @@ class PendingTranslationStats:
         deduplicate: bool = True,
         plans: list[NamespacePlan] | None = None,
     ) -> int:
-        """預估送往 Gemini API 的批次數量。"""
+        """依據「按模組分開送出」原則預估送往 Gemini API 的批次數量。"""
         if plans is None:
             item_count = self.unique_entries if deduplicate else self.total_entries
             char_count = self.unique_chars if deduplicate else self.total_chars
@@ -207,21 +258,19 @@ class PendingTranslationStats:
             by_chars = (char_count + max_chars - 1) // max_chars
             return max(by_items, by_chars)
 
-        if deduplicate:
-            unique_map: dict[str, str] = {}
-            seen: set[str] = set()
-            for plan in plans:
-                for entry in plan.pending_entries:
-                    if entry.source_text not in seen:
-                        seen.add(entry.source_text)
-                        unique_map[f"u{len(unique_map)}"] = entry.source_text
-            return len(split_smart_batches(unique_map, max_items=max_items, max_chars=max_chars))
-
         total_batches = 0
         for plan in plans:
             if not plan.pending_entries:
                 continue
-            entries_map = {entry.key: entry.source_text for entry in plan.pending_entries}
+            if deduplicate:
+                entries_map: dict[str, str] = {}
+                seen: set[str] = set()
+                for entry in plan.pending_entries:
+                    if entry.source_text not in seen:
+                        seen.add(entry.source_text)
+                        entries_map[entry.key] = entry.source_text
+            else:
+                entries_map = {entry.key: entry.source_text for entry in plan.pending_entries}
             total_batches += len(
                 split_smart_batches(entries_map, max_items=max_items, max_chars=max_chars)
             )
@@ -229,12 +278,12 @@ class PendingTranslationStats:
 
 
 def compute_pending_stats(plans: list[NamespacePlan]) -> PendingTranslationStats:
-    """統計所有待翻譯條目之筆數、去重筆數、單詞數與字元數。"""
+    """統計所有待翻譯條目（以模組內去重計入預計送出量）。"""
     namespace_count = 0
     total_entries = 0
     total_words = 0
     total_chars = 0
-    unique_texts: set[str] = set()
+    unique_entries = 0
     unique_words = 0
     unique_chars = 0
 
@@ -242,18 +291,19 @@ def compute_pending_stats(plans: list[NamespacePlan]) -> PendingTranslationStats
         if not plan.pending_entries:
             continue
         namespace_count += 1
+        seen_in_mod: set[str] = set()
         for entry in plan.pending_entries:
             total_entries += 1
             words = count_words(entry.source_text)
             chars = len(entry.source_text)
             total_words += words
             total_chars += chars
-            if entry.source_text not in unique_texts:
-                unique_texts.add(entry.source_text)
+            if entry.source_text not in seen_in_mod:
+                seen_in_mod.add(entry.source_text)
+                unique_entries += 1
                 unique_words += words
                 unique_chars += chars
 
-    unique_entries = len(unique_texts)
     return PendingTranslationStats(
         namespace_count=namespace_count,
         total_entries=total_entries,
@@ -277,6 +327,7 @@ class PreparedBuild:
     build_log_path: Path
     conversion_log_path: Path
     translation_log_path: Path
+    update_mode: bool = False
     total_jars: int = 0
     processed_jars: int = 0
     skipped_jars: int = 0
@@ -284,6 +335,10 @@ class PreparedBuild:
     pending_plans: list[NamespacePlan] = field(default_factory=list)
     converted_namespaces: int = 0
     converted_entries: int = 0
+    custom_rule_replacements: int = 0
+    reused_existing_namespaces: int = 0
+    reused_existing_entries: int = 0
+    supplemented_from_jar_entries: int = 0
     elapsed_seconds: float = 0.0
 
     @property
@@ -314,6 +369,8 @@ class PipelineSummary:
     skipped_jars: int = 0
     results: list[NamespaceResult] = field(default_factory=list)
     elapsed_seconds: float = 0.0
+    update_mode: bool = False
+    reused_existing_entries: int = 0
     translation_skipped: bool = False
     translation_cancelled: bool = False
     api_prompt_tokens: int = 0
@@ -361,7 +418,8 @@ class TranslationPipeline:
         *,
         translator: TranslatorProtocol | None = None,
         converter: ChineseConverter | None = None,
-        ignore_terms: frozenset[str] | set[str] | None = None,
+        ignore_terms: frozenset[str] | set[str] | list[str] | None = None,
+        custom_conversion_rules: Mapping[str, str] | None = None,
         check_untranslated: bool = True,
         check_format_tokens: bool = True,
     ) -> None:
@@ -370,7 +428,13 @@ class TranslationPipeline:
         )
         # 延遲初始化 OpenCC：僅在真正遇到 5-2 分支時才載入，避免無需求時失敗
         self._converter: ChineseConverter | None = converter
-        self.ignore_terms = ignore_terms
+        self.ignore_terms = set(ignore_terms) if ignore_terms is not None else None
+        self.custom_conversion_rules: dict[str, str] = (
+            {str(k): str(v) for k, v in custom_conversion_rules.items() if k}
+            if custom_conversion_rules
+            else {}
+        )
+        self._custom_rules_pattern = build_custom_rules_pattern(self.custom_conversion_rules)
         self.check_untranslated = check_untranslated
         self.check_format_tokens = check_format_tokens
 
@@ -379,6 +443,64 @@ class TranslationPipeline:
             self._converter = OpenCCConverter("s2twp")
         return self._converter
 
+    def _apply_custom_rules_to_dict(self, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """對字典字串值套用自訂簡繁替換規則（保留格式碼），回傳 `(新字典, 總替換次數)`。"""
+        if not self.custom_conversion_rules:
+            return data, 0
+        updated: dict[str, Any] = {}
+        total_replacements = 0
+        for key, value in data.items():
+            if isinstance(value, str):
+                new_value, count = apply_custom_conversion_rules(
+                    value, self.custom_conversion_rules, self._custom_rules_pattern
+                )
+                updated[key] = new_value
+                total_replacements += count
+            else:
+                updated[key] = value
+        return updated, total_replacements
+
+    def _load_existing_output_lang(
+        self,
+        output_dir: Path,
+        namespace: str,
+        build_logger: BuildLogger,
+    ) -> dict[str, Any] | None:
+        """在更新模式下讀取輸出資料夾中既有的 `zh_tw.json`。"""
+        try:
+            existing_path = resolve_safe_output_path(
+                output_dir, "assets", namespace, "lang", "zh_tw.json"
+            )
+        except ValueError:
+            return None
+
+        if not existing_path.is_file():
+            return None
+
+        try:
+            raw_text = existing_path.read_text(encoding="utf-8-sig")
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                build_logger.warning(
+                    f"[更新模式] 既有語言檔根節點非 JSON 物件，將忽略並重新處理：{existing_path}"
+                )
+                return None
+            return {str(k): v for k, v in parsed.items()}
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            build_logger.warning(
+                f"[更新模式] 無法讀取既有語言檔（{existing_path.name}），將改用模組來源：{exc}"
+            )
+            return None
+
+    def _is_usable_existing_translation(self, en_value: Any, zh_value: Any) -> bool:
+        """判斷既有譯文條目是否有效（非空值、非未翻譯之英文原句）。"""
+        if detect_invalid_value(zh_value) is not None:
+            return False
+        if isinstance(en_value, str) and detect_invalid_value(en_value) is None:
+            if self.check_untranslated and zh_value == en_value:
+                return should_ignore_identical_to_english(en_value, ignore_terms=self.ignore_terms)
+        return True
+
     def scan_and_prepare(
         self,
         mods_dir: Path,
@@ -386,13 +508,15 @@ class TranslationPipeline:
         pack_format: int,
         *,
         description: str = DEFAULT_PACK_DESCRIPTION,
+        update_mode: bool = False,
         progress_callback: ProgressCallback | None = None,
         build_log_callback: LogCallback | None = None,
         conversion_log_callback: LogCallback | None = None,
     ) -> PreparedBuild:
         """階段一：唯讀掃描 `.jar`、執行 5-2 簡繁轉換並暫存所有待翻譯項目。
 
-        此階段不呼叫任何翻譯介面或外部 API。
+        若啟用 `update_mode=True`，會優先比對並沿用 `output_dir` 中既有的 `zh_tw.json` 譯文，
+        以大幅減少後續翻譯需求。
         """
         start_time = time.perf_counter()
         mods_path = Path(mods_dir)
@@ -423,13 +547,21 @@ class TranslationPipeline:
                 build_log_path=build_logger.log_path,
                 conversion_log_path=conversion_logger.log_path,
                 translation_log_path=out_path / TRANSLATION_LOG_FILENAME,
+                update_mode=update_mode,
             )
 
+            mode_label = "更新模式（比對既有輸出檔）" if update_mode else "全新建置"
             build_logger.info(
-                f"開始階段一（掃描與準備）| mods_dir={mods_path} | output_dir={out_path}"
+                f"開始階段一（掃描與準備）| 模式={mode_label} | "
+                f"mods_dir={mods_path} | output_dir={out_path}"
             )
+            if self.ignore_terms:
+                build_logger.info(f"已載入自訂免翻詞彙：{len(self.ignore_terms)} 筆")
             build_logger.info(f"已產生 pack.mcmeta（pack_format={pack_format}）")
-            conversion_logger.info("繁簡轉換紀錄啟動（僅記錄 5-2 zh_cn -> zh_tw 轉換作業）")
+            conversion_logger.info(
+                "繁簡轉換紀錄啟動（記錄 5-2 zh_cn -> zh_tw 轉換與自訂規則套用）| "
+                f"自訂規則數={len(self.custom_conversion_rules)}"
+            )
 
             if self._converter is None and not is_opencc_available():
                 warning_msg = (
@@ -505,13 +637,22 @@ class TranslationPipeline:
             stats = prepared.stats
             conversion_logger.info(
                 f"繁簡轉換階段結束 | 轉換命名空間數={prepared.converted_namespaces} | "
-                f"實際文字變動條目數={prepared.converted_entries}"
+                f"實際文字變動條目數={prepared.converted_entries} | "
+                f"自訂規則替換次數={prepared.custom_rule_replacements}"
+            )
+            update_note = (
+                f"沿用既有輸出命名空間={prepared.reused_existing_namespaces}, "
+                f"沿用既有條目={prepared.reused_existing_entries}, "
+                f"由模組補回={prepared.supplemented_from_jar_entries}, "
+                if update_mode
+                else ""
             )
             build_logger.info(
                 "階段一完成（等待使用者決定翻譯方式）| "
                 f"總模組={prepared.total_jars}, 已處理={prepared.processed_jars}, 跳過={prepared.skipped_jars}, "
+                f"{update_note}"
                 f"已完成命名空間={len(prepared.completed_results)}, 待翻譯命名空間={stats.namespace_count}, "
-                f"待翻譯條目={stats.total_entries}（去重後={stats.unique_entries}）, "
+                f"待翻譯條目={stats.total_entries}（模組內去重後={stats.unique_entries}）, "
                 f"英文單詞數={stats.total_words}（去重後={stats.unique_words}）, "
                 f"字元數={stats.total_chars}（去重後={stats.unique_chars}）, "
                 f"耗時={prepared.elapsed_seconds:.2f}s"
@@ -551,16 +692,16 @@ class TranslationPipeline:
             ) as translation_logger,
         ):
             translation_logger.info(
-                f"翻譯作業啟動 | translator={type(active_translator).__name__} | "
-                f"全域去重={'開啟' if deduplicate else '關閉'} | "
+                f"翻譯作業啟動（按模組分開送出）| translator={type(active_translator).__name__} | "
+                f"模組內去重={'開啟' if deduplicate else '關閉'} | "
                 f"待翻譯命名空間={stats.namespace_count} | "
                 f"總條目={stats.total_entries} | 去重後條目={stats.unique_entries}（節省 {stats.duplicate_entries_saved} 筆）| "
                 f"單詞數={stats.unique_words if deduplicate else stats.total_words} | "
                 f"字元數={stats.unique_chars if deduplicate else stats.total_chars}"
             )
             build_logger.info(
-                f"開始階段二（翻譯補齊）| translator={type(active_translator).__name__} | "
-                f"去重={'開啟' if deduplicate else '關閉'}"
+                f"開始階段二（按模組翻譯補齊）| translator={type(active_translator).__name__} | "
+                f"模組內去重={'開啟' if deduplicate else '關閉'}"
             )
 
             # 若為 GeminiTranslator 且未自行綁定 log_callback，暫時將其紀錄導向 translation.log
@@ -578,24 +719,15 @@ class TranslationPipeline:
 
             all_results: list[NamespaceResult] = list(prepared.completed_results)
             try:
-                if deduplicate:
-                    all_results.extend(
-                        self._translate_plans_deduplicated(
-                            prepared=prepared,
-                            translator=active_translator,
-                            translation_logger=translation_logger,
-                            progress_callback=progress_callback,
-                        )
+                all_results.extend(
+                    self._translate_plans_per_namespace(
+                        prepared=prepared,
+                        translator=active_translator,
+                        translation_logger=translation_logger,
+                        deduplicate_within_mod=deduplicate,
+                        progress_callback=progress_callback,
                     )
-                else:
-                    all_results.extend(
-                        self._translate_plans_per_namespace(
-                            prepared=prepared,
-                            translator=active_translator,
-                            translation_logger=translation_logger,
-                            progress_callback=progress_callback,
-                        )
-                    )
+                )
             finally:
                 if isinstance(active_translator, GeminiTranslator):
                     if previous_gemini_log is None and active_translator._log_callback is not None:  # noqa: SLF001
@@ -627,6 +759,8 @@ class TranslationPipeline:
                 skipped_jars=prepared.skipped_jars,
                 results=all_results,
                 elapsed_seconds=prepared.elapsed_seconds + elapsed,
+                update_mode=prepared.update_mode,
+                reused_existing_entries=prepared.reused_existing_entries,
                 translation_cancelled=was_cancelled,
                 api_prompt_tokens=prompt_tokens,
                 api_candidates_tokens=candidates_tokens,
@@ -756,6 +890,8 @@ class TranslationPipeline:
                 skipped_jars=prepared.skipped_jars,
                 results=all_results,
                 elapsed_seconds=prepared.elapsed_seconds + elapsed,
+                update_mode=prepared.update_mode,
+                reused_existing_entries=prepared.reused_existing_entries,
                 translation_skipped=True,
             )
 
@@ -818,6 +954,22 @@ class TranslationPipeline:
             en_data: dict[str, Any] | None = None
             if ns_entry.has_lang("en_us"):
                 en_data = read_lang_json(ns_entry.jar_path, ns_entry.lang_entries["en_us"])
+
+            # 更新模式：優先讀取輸出資料夾既有 zh_tw.json，並嘗試先以模組內中文檔補缺
+            if prepared.update_mode:
+                existing_out = self._load_existing_output_lang(
+                    prepared.output_dir, namespace, build_logger
+                )
+                if existing_out is not None:
+                    self._prepare_update_mode_namespace(
+                        ns_entry=ns_entry,
+                        existing_out_data=existing_out,
+                        en_data=en_data,
+                        prepared=prepared,
+                        build_logger=build_logger,
+                        conversion_logger=conversion_logger,
+                    )
+                    return
 
             # 5-1：已有 zh_tw.json
             if ns_entry.has_lang("zh_tw"):
@@ -943,14 +1095,16 @@ class TranslationPipeline:
             )
             return
 
+        merged_zh_tw = dict(zh_tw_data)
         pending = self._collect_pending_entries(
             en_data=en_data,
             report=report,
             namespace=namespace,
             build_logger=build_logger,
+            base_data=merged_zh_tw,
         )
         if not pending:
-            out_file = write_lang_file(prepared.output_dir, namespace, zh_tw_data)
+            out_file = write_lang_file(prepared.output_dir, namespace, merged_zh_tw)
             prepared.completed_results.append(
                 NamespaceResult(
                     jar_path=ns_entry.jar_path,
@@ -977,7 +1131,7 @@ class TranslationPipeline:
                 source_lang="zh_tw",
                 target_status=NamespaceStatus.ST_5_1_PATCHED,
                 skipped_status=NamespaceStatus.ST_5_1_SKIPPED_TRANSLATION,
-                base_data=dict(zh_tw_data),
+                base_data=merged_zh_tw,
                 pending_entries=pending,
                 missing_count=len(report.missing_keys),
                 invalid_count=len(report.invalid_value_keys),
@@ -987,18 +1141,170 @@ class TranslationPipeline:
             )
         )
 
-    def _prepare_zh_cn_fallback(
+    def _prepare_update_mode_namespace(
         self,
         *,
         ns_entry: NamespaceLangFiles,
-        zh_cn_data: dict[str, Any],
+        existing_out_data: dict[str, Any],
         en_data: dict[str, Any] | None,
         prepared: PreparedBuild,
         build_logger: BuildLogger,
         conversion_logger: BuildLogger,
     ) -> None:
+        """更新模式：沿用輸出目錄既有 `zh_tw.json`，先以模組內中文補缺，最後僅送出剩餘待翻項目。"""
         namespace = ns_entry.namespace
         jar_name = ns_entry.jar_path.name
+        prepared.reused_existing_namespaces += 1
+
+        if en_data is None:
+            reused_valid = sum(
+                1 for value in existing_out_data.values() if detect_invalid_value(value) is None
+            )
+            prepared.reused_existing_entries += reused_valid
+            out_file = write_lang_file(prepared.output_dir, namespace, existing_out_data)
+            build_logger.info(
+                f"[更新模式] {jar_name} ({namespace}) 無 en_us.json 基準檔，直接沿用既有 zh_tw.json（有效 {reused_valid} 筆）。"
+            )
+            prepared.completed_results.append(
+                NamespaceResult(
+                    jar_path=ns_entry.jar_path,
+                    namespace=namespace,
+                    status=NamespaceStatus.ST_UPDATE_REUSED,
+                    output_path=out_file,
+                    reason="更新模式沿用既有 zh_tw.json（無 en_us.json）",
+                )
+            )
+            return
+
+        # 統計既有輸出中已有效且可用的條目數
+        merged_data = dict(existing_out_data)
+        reused_count = sum(
+            1
+            for key, en_val in en_data.items()
+            if key in merged_data and self._is_usable_existing_translation(en_val, merged_data[key])
+        )
+
+        # 檢查既有輸出仍缺哪些鍵；若 .jar 內有 zh_tw.json 或 zh_cn.json，先用來補缺以減少 API 用量
+        supplemented_count = 0
+        jar_candidate_data: dict[str, Any] | None = None
+        jar_candidate_source = ""
+
+        initial_report = check_translation_integrity(
+            en_data,
+            merged_data,
+            check_untranslated=self.check_untranslated,
+            check_format_tokens=self.check_format_tokens,
+            ignore_terms=self.ignore_terms,
+        )
+        if not initial_report.is_complete:
+            if ns_entry.has_lang("zh_tw"):
+                jar_candidate_data = read_lang_json(ns_entry.jar_path, ns_entry.lang_entries["zh_tw"])
+                jar_candidate_source = "jar:zh_tw"
+            elif ns_entry.has_lang("zh_cn"):
+                raw_cn = read_lang_json(ns_entry.jar_path, ns_entry.lang_entries["zh_cn"])
+                jar_candidate_data = self._convert_zh_cn_dict(
+                    jar_name=jar_name,
+                    namespace=namespace,
+                    zh_cn_data=raw_cn,
+                    prepared=prepared,
+                    conversion_logger=conversion_logger,
+                )
+                jar_candidate_source = "jar:zh_cn(s2twp)"
+
+            if jar_candidate_data is not None:
+                for key in initial_report.keys_needing_translation:
+                    if key in jar_candidate_data and self._is_usable_existing_translation(
+                        en_data.get(key), jar_candidate_data[key]
+                    ):
+                        merged_data[key] = jar_candidate_data[key]
+                        supplemented_count += 1
+
+        prepared.reused_existing_entries += reused_count
+        prepared.supplemented_from_jar_entries += supplemented_count
+
+        report = check_translation_integrity(
+            en_data,
+            merged_data,
+            check_untranslated=self.check_untranslated,
+            check_format_tokens=self.check_format_tokens,
+            ignore_terms=self.ignore_terms,
+        )
+        self._log_report_warnings(jar_name, namespace, report, build_logger)
+
+        if report.is_complete:
+            out_file = write_lang_file(prepared.output_dir, namespace, merged_data)
+            build_logger.info(
+                f"[更新模式] {jar_name} ({namespace}) 已完整，無須呼叫 API | "
+                f"沿用既有={reused_count}, 模組補回={supplemented_count}"
+                f"{f'（來源 {jar_candidate_source}）' if supplemented_count else ''}"
+            )
+            prepared.completed_results.append(
+                NamespaceResult(
+                    jar_path=ns_entry.jar_path,
+                    namespace=namespace,
+                    status=NamespaceStatus.ST_UPDATE_REUSED,
+                    output_path=out_file,
+                    format_warning_count=len(report.format_mismatches),
+                )
+            )
+            return
+
+        pending = self._collect_pending_entries(
+            en_data=en_data,
+            report=report,
+            namespace=namespace,
+            build_logger=build_logger,
+            base_data=merged_data,
+        )
+        if not pending:
+            out_file = write_lang_file(prepared.output_dir, namespace, merged_data)
+            prepared.completed_results.append(
+                NamespaceResult(
+                    jar_path=ns_entry.jar_path,
+                    namespace=namespace,
+                    status=NamespaceStatus.ST_UPDATE_REUSED,
+                    output_path=out_file,
+                    missing_count=len(report.missing_keys),
+                    invalid_count=len(report.invalid_value_keys),
+                    untranslated_count=len(report.untranslated_keys),
+                    format_warning_count=len(report.format_mismatches),
+                )
+            )
+            return
+
+        build_logger.info(
+            f"[更新模式] {jar_name} ({namespace}) | 沿用既有={reused_count}, "
+            f"模組補回={supplemented_count}, 剩餘待翻譯={len(pending)} "
+            f"（缺漏={len(report.missing_keys)}, 無效={len(report.invalid_value_keys)}, "
+            f"未翻={len(report.untranslated_keys)}）"
+        )
+        prepared.pending_plans.append(
+            NamespacePlan(
+                jar_path=ns_entry.jar_path,
+                namespace=namespace,
+                source_lang="update",
+                target_status=NamespaceStatus.ST_UPDATE_PATCHED,
+                skipped_status=NamespaceStatus.ST_UPDATE_SKIPPED_TRANSLATION,
+                base_data=merged_data,
+                pending_entries=pending,
+                missing_count=len(report.missing_keys),
+                invalid_count=len(report.invalid_value_keys),
+                untranslated_count=len(report.untranslated_keys),
+                format_warning_count=len(report.format_mismatches),
+                write_base_on_skip=True,
+            )
+        )
+
+    def _convert_zh_cn_dict(
+        self,
+        *,
+        jar_name: str,
+        namespace: str,
+        zh_cn_data: dict[str, Any],
+        prepared: PreparedBuild,
+        conversion_logger: BuildLogger,
+    ) -> dict[str, Any]:
+        """執行 `OpenCC("s2twp")` 與自訂簡繁轉換規則並記錄至 `conversion.log`。"""
         conv_start = time.perf_counter()
         converter = self._get_converter()
         profile = getattr(converter, "profile", "custom")
@@ -1016,12 +1322,42 @@ class TranslationPipeline:
             else:
                 converted_data[key] = value
 
+        custom_rule_count = 0
+        if self.custom_conversion_rules:
+            converted_data, custom_rule_count = self._apply_custom_rules_to_dict(converted_data)
+            prepared.custom_rule_replacements += custom_rule_count
+
         conv_elapsed = time.perf_counter() - conv_start
         prepared.converted_namespaces += 1
         prepared.converted_entries += changed_count
+        custom_suffix = (
+            f", 自訂規則替換={custom_rule_count}" if self.custom_conversion_rules else ""
+        )
         conversion_logger.info(
             f"[5-2] {jar_name} ({namespace}) 簡繁轉換完成（profile={profile}）| "
-            f"字串總數={string_count}, 實際轉換變動={changed_count}, 耗時={conv_elapsed:.3f}s"
+            f"字串總數={string_count}, 實際轉換變動={changed_count}{custom_suffix}, "
+            f"耗時={conv_elapsed:.3f}s"
+        )
+        return converted_data
+
+    def _prepare_zh_cn_fallback(
+        self,
+        *,
+        ns_entry: NamespaceLangFiles,
+        zh_cn_data: dict[str, Any],
+        en_data: dict[str, Any] | None,
+        prepared: PreparedBuild,
+        build_logger: BuildLogger,
+        conversion_logger: BuildLogger,
+    ) -> None:
+        namespace = ns_entry.namespace
+        jar_name = ns_entry.jar_path.name
+        converted_data = self._convert_zh_cn_dict(
+            jar_name=jar_name,
+            namespace=namespace,
+            zh_cn_data=zh_cn_data,
+            prepared=prepared,
+            conversion_logger=conversion_logger,
         )
 
         if en_data is None:
@@ -1070,14 +1406,16 @@ class TranslationPipeline:
             )
             return
 
+        merged_converted = dict(converted_data)
         pending = self._collect_pending_entries(
             en_data=en_data,
             report=report,
             namespace=namespace,
             build_logger=build_logger,
+            base_data=merged_converted,
         )
         if not pending:
-            out_file = write_lang_file(prepared.output_dir, namespace, converted_data)
+            out_file = write_lang_file(prepared.output_dir, namespace, merged_converted)
             prepared.completed_results.append(
                 NamespaceResult(
                     jar_path=ns_entry.jar_path,
@@ -1104,7 +1442,7 @@ class TranslationPipeline:
                 source_lang="zh_cn",
                 target_status=NamespaceStatus.ST_5_2_CONVERTED_PATCHED,
                 skipped_status=NamespaceStatus.ST_5_2_CONVERTED_SKIPPED_TRANSLATION,
-                base_data=dict(converted_data),
+                base_data=merged_converted,
                 pending_entries=pending,
                 missing_count=len(report.missing_keys),
                 invalid_count=len(report.invalid_value_keys),
@@ -1127,8 +1465,12 @@ class TranslationPipeline:
 
         pending: list[PendingEntry] = []
         invalid_en_count = 0
+        ignored_count = 0
         for key, value in en_data.items():
             if isinstance(value, str) and detect_invalid_value(value) is None:
+                if should_ignore_identical_to_english(value, ignore_terms=self.ignore_terms):
+                    ignored_count += 1
+                    continue
                 pending.append(PendingEntry(key=key, source_text=value, reason="en_only"))
             else:
                 invalid_en_count += 1
@@ -1136,6 +1478,10 @@ class TranslationPipeline:
         if invalid_en_count:
             build_logger.warning(
                 f"[5-3] {jar_name} ({namespace}) en_us.json 含 {invalid_en_count} 筆無效值，已保留原值。"
+            )
+        if ignored_count:
+            build_logger.info(
+                f"[5-3] {jar_name} ({namespace}) 已依免翻規則排除 {ignored_count} 筆條目（直接保留原文）。"
             )
 
         if not pending:
@@ -1176,11 +1522,20 @@ class TranslationPipeline:
         report: IntegrityReport,
         namespace: str,
         build_logger: BuildLogger,
+        base_data: dict[str, Any] | None = None,
     ) -> list[PendingEntry]:
         pending: list[PendingEntry] = []
+        ignored_count = 0
         for key in report.keys_needing_translation:
             en_value = en_data.get(key)
             if isinstance(en_value, str) and detect_invalid_value(en_value) is None:
+                if should_ignore_identical_to_english(en_value, ignore_terms=self.ignore_terms):
+                    ignored_count += 1
+                    if base_data is not None and (
+                        key not in base_data or detect_invalid_value(base_data.get(key)) is not None
+                    ):
+                        base_data[key] = en_value
+                    continue
                 pending.append(
                     PendingEntry(
                         key=key,
@@ -1192,73 +1547,11 @@ class TranslationPipeline:
                 build_logger.warning(
                     f"略過無效英文基準條目 key={key}（namespace={namespace}）"
                 )
+        if ignored_count:
+            build_logger.info(
+                f"已依免翻規則排除 {ignored_count} 筆條目（namespace={namespace}，直接保留原文）。"
+            )
         return pending
-
-    def _translate_plans_deduplicated(
-        self,
-        *,
-        prepared: PreparedBuild,
-        translator: TranslatorProtocol,
-        translation_logger: BuildLogger,
-        progress_callback: ProgressCallback | None,
-    ) -> list[NamespaceResult]:
-        """跨所有模組進行重複字串去重，翻譯完成後再依對照表精準回填。"""
-        unique_text_to_id: dict[str, str] = {}
-        unique_entries: dict[str, str] = {}
-        for plan in prepared.pending_plans:
-            for entry in plan.pending_entries:
-                if entry.source_text not in unique_text_to_id:
-                    synthetic_id = str(len(unique_text_to_id))
-                    unique_text_to_id[entry.source_text] = synthetic_id
-                    unique_entries[synthetic_id] = entry.source_text
-
-        translated_by_id: dict[str, str] = {}
-        if unique_entries:
-            translated_by_id = translator.translate_entries(
-                unique_entries,
-                context={"mode": "deduplicated_batch", "namespaces": str(len(prepared.pending_plans))},
-            )
-
-        results: list[NamespaceResult] = []
-        total_plans = len(prepared.pending_plans)
-        for index, plan in enumerate(prepared.pending_plans, start=1):
-            merged = dict(plan.base_data)
-            extra_format_warnings = 0
-            for entry in plan.pending_entries:
-                synthetic_id = unique_text_to_id[entry.source_text]
-                translated_text = translated_by_id.get(synthetic_id, entry.source_text)
-                if self.check_format_tokens:
-                    validation = validate_format_tokens(entry.source_text, translated_text)
-                    if not validation.is_valid:
-                        extra_format_warnings += 1
-                        translation_logger.warning(
-                            f"格式碼警告 {plan.jar_path.name} ({plan.namespace}) key={entry.key} | "
-                            f"缺漏={validation.missing_tokens}, 多餘={validation.extra_tokens}"
-                        )
-                merged[entry.key] = translated_text
-
-            out_file = write_lang_file(prepared.output_dir, plan.namespace, merged)
-            translation_logger.info(
-                f"[{plan.target_status.value}] {plan.jar_path.name} ({plan.namespace}) "
-                f"已回填 {len(plan.pending_entries)} 筆譯文並寫出 {out_file.name}"
-            )
-            results.append(
-                NamespaceResult(
-                    jar_path=plan.jar_path,
-                    namespace=plan.namespace,
-                    status=plan.target_status,
-                    output_path=out_file,
-                    missing_count=plan.missing_count,
-                    invalid_count=plan.invalid_count,
-                    untranslated_count=plan.untranslated_count,
-                    patched_count=len(plan.pending_entries),
-                    format_warning_count=plan.format_warning_count + extra_format_warnings,
-                )
-            )
-            if progress_callback is not None and not isinstance(translator, GeminiTranslator):
-                progress_callback(index, max(total_plans, 1), f"已完成翻譯：{plan.namespace}")
-
-        return results
 
     def _translate_plans_per_namespace(
         self,
@@ -1266,34 +1559,93 @@ class TranslationPipeline:
         prepared: PreparedBuild,
         translator: TranslatorProtocol,
         translation_logger: BuildLogger,
-        progress_callback: ProgressCallback | None,
+        deduplicate_within_mod: bool = True,
+        progress_callback: ProgressCallback | None = None,
     ) -> list[NamespaceResult]:
-        """依個別 Namespace 分開送交翻譯介面（保留上下文與既有批次測試行為）。"""
+        """按模組（Namespace）分開送交翻譯，並於需要時執行模組內重複字串去重。"""
         results: list[NamespaceResult] = []
         total_plans = len(prepared.pending_plans)
+        aborted_by_cancel = False
 
         for index, plan in enumerate(prepared.pending_plans, start=1):
-            to_translate = {entry.key: entry.source_text for entry in plan.pending_entries}
+            merged = dict(plan.base_data)
+            extra_format_warnings = 0
+
+            # 若先前模組已觸發取消，後續模組不再呼叫 API，保留基礎資料
+            if aborted_by_cancel or (
+                isinstance(translator, GeminiTranslator) and translator.was_cancelled
+            ):
+                aborted_by_cancel = True
+                out_file = (
+                    write_lang_file(prepared.output_dir, plan.namespace, merged)
+                    if plan.write_base_on_skip
+                    else None
+                )
+                translation_logger.warning(
+                    f"[模組 {index}/{total_plans}] {plan.namespace} 因先前已取消，略過 API 呼叫。"
+                )
+                results.append(
+                    NamespaceResult(
+                        jar_path=plan.jar_path,
+                        namespace=plan.namespace,
+                        status=plan.skipped_status,
+                        output_path=out_file,
+                        missing_count=plan.missing_count,
+                        invalid_count=plan.invalid_count,
+                        untranslated_count=plan.untranslated_count,
+                        patched_count=0,
+                        format_warning_count=plan.format_warning_count,
+                        reason="使用者已取消翻譯",
+                    )
+                )
+                continue
+
             context = {
                 "jar_name": plan.jar_path.name,
                 "namespace": plan.namespace,
                 "source_lang": plan.source_lang,
             }
-            translated = translator.translate_entries(to_translate, context=context)
 
-            merged = dict(plan.base_data)
-            extra_format_warnings = 0
-            for entry in plan.pending_entries:
-                translated_text = translated.get(entry.key, entry.source_text)
-                if self.check_format_tokens:
-                    validation = validate_format_tokens(entry.source_text, translated_text)
-                    if not validation.is_valid:
-                        extra_format_warnings += 1
-                        translation_logger.warning(
-                            f"格式碼警告 {plan.jar_path.name} ({plan.namespace}) key={entry.key} | "
-                            f"缺漏={validation.missing_tokens}, 多餘={validation.extra_tokens}"
-                        )
-                merged[entry.key] = translated_text
+            if deduplicate_within_mod:
+                unique_text_to_key: dict[str, str] = {}
+                to_translate: dict[str, str] = {}
+                for entry in plan.pending_entries:
+                    if entry.source_text not in unique_text_to_key:
+                        unique_text_to_key[entry.source_text] = entry.key
+                        to_translate[entry.key] = entry.source_text
+                saved_in_mod = len(plan.pending_entries) - len(to_translate)
+                if saved_in_mod > 0:
+                    translation_logger.info(
+                        f"[模組 {index}/{total_plans}] {plan.namespace} 模組內去重："
+                        f"{len(plan.pending_entries)} → {len(to_translate)} 筆（節省 {saved_in_mod} 筆）"
+                    )
+                translated = translator.translate_entries(to_translate, context=context)
+                for entry in plan.pending_entries:
+                    rep_key = unique_text_to_key[entry.source_text]
+                    translated_text = translated.get(rep_key, entry.source_text)
+                    if self.check_format_tokens:
+                        validation = validate_format_tokens(entry.source_text, translated_text)
+                        if not validation.is_valid:
+                            extra_format_warnings += 1
+                            translation_logger.warning(
+                                f"格式碼警告 {plan.jar_path.name} ({plan.namespace}) key={entry.key} | "
+                                f"缺漏={validation.missing_tokens}, 多餘={validation.extra_tokens}"
+                            )
+                    merged[entry.key] = translated_text
+            else:
+                to_translate = {entry.key: entry.source_text for entry in plan.pending_entries}
+                translated = translator.translate_entries(to_translate, context=context)
+                for entry in plan.pending_entries:
+                    translated_text = translated.get(entry.key, entry.source_text)
+                    if self.check_format_tokens:
+                        validation = validate_format_tokens(entry.source_text, translated_text)
+                        if not validation.is_valid:
+                            extra_format_warnings += 1
+                            translation_logger.warning(
+                                f"格式碼警告 {plan.jar_path.name} ({plan.namespace}) key={entry.key} | "
+                                f"缺漏={validation.missing_tokens}, 多餘={validation.extra_tokens}"
+                            )
+                    merged[entry.key] = translated_text
 
             out_file = write_lang_file(prepared.output_dir, plan.namespace, merged)
             translation_logger.info(

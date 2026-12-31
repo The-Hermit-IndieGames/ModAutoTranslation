@@ -50,9 +50,12 @@ BASE_TRANSLATION_INSTRUCTION = (
     "1. 一律使用自然流暢的台灣繁體中文（zh_TW）慣用語。\n"
     "2. 嚴格保留所有格式碼、佔位符與換行符號（例如 %s、%1$s、%d、{0}、§a、\\n、%%），不可增刪或改寫。\n"
     "3. 保留合理的技術縮寫、單位或品牌名稱。\n"
-    "4. 輸入為緊湊 JSON 陣列 [[id,\"原文\"],...]；請僅回傳相同結構的 JSON 陣列 [[id,\"譯文\"],...]，"
+    "4. 使用者訊息開頭可能包含 [所屬模組: <namespace>] 標註，僅供參考該批文字所屬模組以維持術語一致；請勿翻譯或輸出該標註。\n"
+    "5. 輸入內容為緊湊 JSON 陣列 [[id,\"原文\"],...]；請僅回傳相同結構的 JSON 陣列 [[id,\"譯文\"],...]，"
     "保持每個整數 id 一對一對應，不可遺漏、合併、新增 id，也不要輸出任何額外說明。"
 )
+
+SAFE_MODULE_LABEL_PATTERN = re.compile(r"[^A-Za-z0-9_.\-]")
 
 RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 FATAL_HTTP_STATUS_CODES = frozenset({400, 401, 403, 404})
@@ -247,6 +250,25 @@ def decode_compact_batch(
             missing_keys.append(original_key)
 
     return decoded, missing_keys
+
+
+def format_module_tagged_payload(
+    compact_json: str,
+    context: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """在緊湊 JSON 陣列前方加上經清洗的所屬模組標註。
+
+    Returns:
+        `(module_label, user_message_text)`。
+    """
+    raw_namespace = ""
+    if context:
+        raw_namespace = str(context.get("namespace", "")).strip()
+    # 清洗模組名稱字元，避免惡意檔名或命名空間造成提示詞注入（Prompt Injection）
+    module_label = SAFE_MODULE_LABEL_PATTERN.sub("", raw_namespace)[:64]
+    if not module_label:
+        return "", compact_json
+    return module_label, f"[所屬模組: {module_label}]\n{compact_json}"
 
 
 def build_system_instruction(custom_prompt: str = "") -> str:
@@ -605,10 +627,12 @@ class GeminiTranslator(BaseTranslator):
         )
         total_batches = len(batches)
         translated: dict[str, str] = {}
+        module_label, _ = format_module_tagged_payload("", context)
+        mod_prefix = f"[模組 {module_label}] " if module_label else ""
 
         self._emit_log(
             "INFO",
-            f"啟動 Gemini API 翻譯 | 模型={self.model} | 待翻條目={len(entries)} | "
+            f"{mod_prefix}啟動 Gemini API 翻譯 | 模型={self.model} | 待翻條目={len(entries)} | "
             f"分批數={total_batches} | 單批上限={self.batch_size} 筆 / {self.max_batch_chars} 字元 | "
             f"批次間隔={self.request_interval_seconds:.1f}s | "
             f"補充任務描述={'已設定' if self.custom_prompt else '無'}",
@@ -625,7 +649,7 @@ class GeminiTranslator(BaseTranslator):
                     if remaining_wait > 0:
                         self._emit_log(
                             "INFO",
-                            f"[批次 {batch_index}/{total_batches}] 排隊等待 {remaining_wait:.1f}s 以節流控制 RPM…",
+                            f"{mod_prefix}[批次 {batch_index}/{total_batches}] 排隊等待 {remaining_wait:.1f}s 以節流控制 RPM…",
                         )
                         self._wait_with_cancel(remaining_wait)
 
@@ -633,19 +657,20 @@ class GeminiTranslator(BaseTranslator):
                     self._progress_callback(
                         batch_index - 1,
                         total_batches,
-                        f"翻譯批次 {batch_index}/{total_batches}（{len(batch)} 筆）…",
+                        f"{mod_prefix}翻譯批次 {batch_index}/{total_batches}（{len(batch)} 筆）…",
                     )
 
                 batch_result = self._translate_batch_with_info(
                     batch,
                     batch_index=batch_index,
                     total_batches=total_batches,
+                    context=context,
                 )
             except TranslationCancelledError:
                 self.was_cancelled = True
                 self._emit_log(
                     "WARNING",
-                    f"[批次 {batch_index}/{total_batches}] 翻譯已由使用者取消；"
+                    f"{mod_prefix}[批次 {batch_index}/{total_batches}] 翻譯已由使用者取消；"
                     "保留已完成批次的譯文，其餘條目暫維持原文。",
                 )
                 for remaining_batch in batches[batch_index - 1 :]:
@@ -655,7 +680,7 @@ class GeminiTranslator(BaseTranslator):
                 self.failed_batches += 1
                 self._emit_log(
                     "ERROR",
-                    f"[批次 {batch_index}/{total_batches}] 遇到不可重試錯誤，中止後續 API 呼叫：{exc}",
+                    f"{mod_prefix}[批次 {batch_index}/{total_batches}] 遇到不可重試錯誤，中止後續 API 呼叫：{exc}",
                 )
                 for remaining_batch in batches[batch_index - 1 :]:
                     translated.update(remaining_batch)
@@ -664,7 +689,7 @@ class GeminiTranslator(BaseTranslator):
                 self.failed_batches += 1
                 self._emit_log(
                     "ERROR",
-                    f"[批次 {batch_index}/{total_batches}] 翻譯失敗，已降級保留原文：{exc}",
+                    f"{mod_prefix}[批次 {batch_index}/{total_batches}] 翻譯失敗，已降級保留原文：{exc}",
                 )
                 batch_result = self.on_batch_error(batch, exc, context)
 
@@ -679,12 +704,12 @@ class GeminiTranslator(BaseTranslator):
                 self._progress_callback(
                     batch_index,
                     total_batches,
-                    f"已完成批次 {batch_index}/{total_batches}",
+                    f"{mod_prefix}已完成批次 {batch_index}/{total_batches}",
                 )
 
         self._emit_log(
             "INFO",
-            f"Gemini API 翻譯結束 | 累計用量（{self.total_usage.format_summary()}）| "
+            f"{mod_prefix}Gemini API 翻譯結束 | 累計用量（{self.total_usage.format_summary()}）| "
             f"失敗批次={self.failed_batches} | 缺失回傳筆數={self.missing_item_count} | "
             f"是否取消={'是' if self.was_cancelled else '否'}",
         )
@@ -695,8 +720,9 @@ class GeminiTranslator(BaseTranslator):
         batch: dict[str, str],
         context: dict[str, str] | None = None,
     ) -> dict[str, str]:
-        _ = context
-        return self._translate_batch_with_info(batch, batch_index=1, total_batches=1)
+        return self._translate_batch_with_info(
+            batch, batch_index=1, total_batches=1, context=context
+        )
 
     def _translate_batch_with_info(
         self,
@@ -704,8 +730,11 @@ class GeminiTranslator(BaseTranslator):
         *,
         batch_index: int,
         total_batches: int,
+        context: dict[str, str] | None = None,
     ) -> dict[str, str]:
         ordered_keys, compact_payload = encode_compact_batch(batch)
+        module_label, user_payload = format_module_tagged_payload(compact_payload, context)
+        mod_prefix = f"[模組 {module_label}] " if module_label else ""
         url = f"{GEMINI_API_BASE_URL}/{self.model}:generateContent"
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -718,7 +747,7 @@ class GeminiTranslator(BaseTranslator):
             "contents": [
                 {
                     "role": "user",
-                    "parts": [{"text": compact_payload}],
+                    "parts": [{"text": user_payload}],
                 }
             ],
             "generationConfig": {
@@ -744,7 +773,7 @@ class GeminiTranslator(BaseTranslator):
                     backoff = min(60.0, (2.0**attempt) + random.uniform(0.2, 1.0))
                     self._emit_log(
                         "WARNING",
-                        f"[批次 {batch_index}/{total_batches}] 第 {attempt + 1} 次嘗試連線失敗，"
+                        f"{mod_prefix}[批次 {batch_index}/{total_batches}] 第 {attempt + 1} 次嘗試連線失敗，"
                         f"{backoff:.1f}s 後重試：{last_error}",
                     )
                     self._wait_with_cancel(backoff)
@@ -772,7 +801,7 @@ class GeminiTranslator(BaseTranslator):
                     self.missing_item_count += len(missing_keys)
                     self._emit_log(
                         "WARNING",
-                        f"[批次 {batch_index}/{total_batches}] 回傳缺失 {len(missing_keys)} 筆 ID，"
+                        f"{mod_prefix}[批次 {batch_index}/{total_batches}] 回傳缺失 {len(missing_keys)} 筆 ID，"
                         f"缺失項目將保留原文：{missing_keys[:5]}"
                         f"{'…' if len(missing_keys) > 5 else ''}",
                     )
@@ -780,7 +809,7 @@ class GeminiTranslator(BaseTranslator):
                 quota_info = self._format_quota_info(rate_headers)
                 self._emit_log(
                     "INFO",
-                    f"[批次 {batch_index}/{total_batches}] 完成（{len(decoded)}/{len(ordered_keys)} 筆，"
+                    f"{mod_prefix}[批次 {batch_index}/{total_batches}] 完成（{len(decoded)}/{len(ordered_keys)} 筆，"
                     f"耗時={elapsed:.2f}s）| 本次用量：{usage.format_summary()} | "
                     f"累計用量：{self.total_usage.format_summary()} | {quota_info}",
                 )
@@ -809,7 +838,7 @@ class GeminiTranslator(BaseTranslator):
                     hint = "（依 Retry-After 標頭）" if retry_after is not None else "（指數退避）"
                     self._emit_log(
                         "WARNING",
-                        f"[批次 {batch_index}/{total_batches}] 收到 HTTP {response.status_code}"
+                        f"{mod_prefix}[批次 {batch_index}/{total_batches}] 收到 HTTP {response.status_code}"
                         f"{request_id_suffix}，將於 {backoff:.1f}s 後進行第 {attempt + 2} 次重試{hint}：{error_detail}",
                     )
                     self._wait_with_cancel(backoff)

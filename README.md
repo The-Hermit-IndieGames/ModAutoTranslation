@@ -6,11 +6,13 @@
 
 - 掃描指定資料夾第一層的 `.jar` 檔案，依封存檔內的 `assets/<namespace>/lang/` 路徑辨識語言檔；同一個 `.jar` 可處理多個 namespace。
 - 不修改來源 `.jar`，並驗證 namespace 以避免不安全路徑。
+- 支援全新建置與更新模式。更新模式會比對輸出資料夾既有的 `zh_tw.json`，沿用有效譯文；仍有缺漏時再以模組內繁體／簡體語言檔補足，減少待翻譯內容。
 - 依序使用 `zh_tw.json`、`zh_cn.json`、`en_us.json` 作為翻譯來源。`zh_cn` 使用 OpenCC `s2twp` 轉換；缺少的翻譯暫存至翻譯階段。
-- 以鍵集合差異、空值、英文原文候選及格式碼／佔位符檢查完整性，不只比較條目數量。
-- 翻譯前顯示待翻譯條目數、跨模組去重後筆數、英文單詞數、字元數及預估批次與等待時間。
-- Gemini 翻譯支援分批、字元數限制、跨模組重複字串去重、批次間隔、重試與取消；使用數字 ID 和本地化字串的緊湊格式送出，完成後還原原始鍵名。
+- 以鍵集合差異、空值、英文原文候選、可設定的免翻詞彙及格式碼／佔位符檢查完整性，不只比較條目數量。
+- 翻譯前顯示待翻譯條目數、模組內去重後筆數、英文單詞數、字元數及預估批次與等待時間。
+- Gemini 翻譯按模組（namespace）分開送出，並在翻譯內容前標註所屬模組；支援分批、字元數限制、模組內重複字串去重、批次間隔、重試與取消。使用數字 ID 和本地化字串的緊湊格式送出，完成後還原原始鍵名。
 - 也提供不呼叫外部 API 的標記 Stub 模式，以及匯出待翻譯清單的跳過模式。
+- 可將非機密 API 參數、建置模式、Minecraft 版本、免翻詞彙及自訂簡繁轉換規則保存於本機配置。
 - 分別記錄主流程、簡繁轉換及翻譯／API 用量。
 
 ## 環境需求與安裝
@@ -38,10 +40,13 @@ python -m src.main
 也可以使用 `python -m src.main --gui` 明確啟動 GUI。操作順序：
 
 1. 選擇包含 `.jar` 的模組資料夾及輸出資料夾，設定 Minecraft 版本與 `pack_format`。版本預設對照表位於 `config/pack_formats.json`，也可手動覆寫格式值。
-2. 按「開始掃描與繁簡轉換」。掃描期間不呼叫翻譯 API；完成後介面會顯示待翻譯統計。
-3. 選擇「開始翻譯（Gemini API）」或「跳過翻譯（輸出待翻清單）」。Gemini 模式可設定模型、每批筆數、單批字元上限、批次間隔、跨模組去重及選填的任務風格描述。
+2. 選擇「全新建置」或「更新模式」。更新模式會優先載入輸出資料夾現有的 `assets/<namespace>/lang/zh_tw.json`，重用可用譯文並比對缺漏；若來源 `.jar` 也有中文語言檔，會先用它補足。
+3. 按「開始掃描與繁簡轉換」。掃描期間不呼叫翻譯 API；完成後介面會顯示待翻譯統計。Gemini 翻譯按 namespace 分開送出，每批前會附上所屬模組標註。
+4. 選擇「開始翻譯（Gemini API）」或「跳過翻譯（輸出待翻清單）」。Gemini 模式可設定模型、每批筆數、單批字元上限、批次間隔、模組內去重及選填的任務風格描述。
 
-GUI 的 Gemini API 金鑰欄位只在程式執行期間保留於記憶體，視窗關閉時清除，不寫入輸出檔案或紀錄檔。若不希望傳送翻譯資料至雲端，請選擇跳過翻譯。
+GUI 提供「Gemini API 金鑰頁」與「查詢用量／配額」按鈕（分別開啟 [API 金鑰管理](https://aistudio.google.com/apikey) 與 [用量／配額頁](https://aistudio.google.com/rate-limit)），以及開啟本機配置資料夾的按鈕。免翻與自訂簡繁轉換規則可透過設定視窗編輯；API 參數與建置選項可用「儲存配置」保存，也會在掃描、翻譯開始及關閉視窗時自動保存。
+
+配置預設存放於 `mc_zh_tw_packager/config/user_settings.json`，包含非機密 API 參數、更新模式、Minecraft 版本、免翻詞彙及自訂簡繁轉換規則。API 金鑰只在程式執行期間保留於記憶體，關閉視窗時清除，絕不寫入配置、輸出檔案或紀錄檔。若不希望傳送翻譯資料至雲端，請選擇跳過翻譯。
 
 ## 命令列使用
 
@@ -57,6 +62,12 @@ python -m src.main --mods-dir "C:\Minecraft\mods" --output-dir "C:\Minecraft\res
 - `skip`：不執行翻譯，輸出未翻譯清單。
 - `gemini`：使用 Gemini API 翻譯。
 
+使用更新模式時加入 `--update`；若本機配置已將更新模式設為開啟，可用 `--no-update` 暫時關閉：
+
+```powershell
+python -m src.main --mods-dir "C:\Minecraft\mods" --output-dir "C:\Minecraft\resourcepacks\zh_tw" --update
+```
+
 Gemini API 金鑰請透過環境變數提供，不要寫入程式碼或放在命令列參數中：
 
 ```powershell
@@ -68,16 +79,18 @@ python -m src.main --mods-dir "C:\Minecraft\mods" --output-dir "C:\Minecraft\res
 
 | 參數 | 說明 | 預設值 |
 | --- | --- | --- |
-| `--mc-version` | Minecraft 版本，依 `config/pack_formats.json` 取得格式值 | `1.21.1` |
+| `--mc-version` | Minecraft 版本，依 `config/pack_formats.json` 取得格式值 | 沿用本機配置（若無配置則為 `1.21.1`） |
+| `--update` / `--no-update` | 啟用／停用更新模式 | 沿用本機配置（若無配置則停用） |
 | `--pack-format` | 手動指定正整數格式值，優先於版本設定 | — |
 | `--description` | `pack.mcmeta` 的資源包說明 | 專案預設說明 |
-| `--batch-size` | 每批最大條目數 | `40` |
-| `--max-batch-chars` | Gemini 每批最大來源文字字元數 | `3000` |
-| `--request-interval` | Gemini 批次間等待秒數 | `4.0` |
-| `--gemini-model` | Gemini 模型名稱 | `gemini-3.5-flash-lite` |
+| `--batch-size` | 每批最大條目數 | 沿用本機配置（若無配置則為 `40`） |
+| `--max-batch-chars` | Gemini 每批最大來源文字字元數 | 沿用本機配置（若無配置則為 `3000`） |
+| `--request-interval` | Gemini 批次間等待秒數 | 沿用本機配置（若無配置則為 `4.0` 秒） |
+| `--gemini-model` | Gemini 模型名稱 | 沿用本機配置（若無配置則為 `gemini-3.5-flash-lite`） |
 | `--gemini-api-key-env` | 存放 API 金鑰的環境變數名稱 | `GEMINI_API_KEY` |
-| `--prompt-note` | 補充翻譯任務描述或風格指引 | 空白 |
-| `--deduplicate` / `--no-deduplicate` | 是否跨模組重複字串去重 | Gemini 開啟、Stub 關閉 |
+| `--prompt-note` | 補充翻譯任務描述或風格指引 | 沿用本機配置（若無配置則空白） |
+| `--deduplicate` / `--no-deduplicate` | 是否在各模組內對重複字串去重 | 沿用本機配置（若無配置則開啟） |
+| `--settings-config` | 指定本機 `user_settings.json` 路徑 | `config/user_settings.json` |
 
 查看完整選項：
 

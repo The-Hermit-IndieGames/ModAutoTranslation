@@ -257,6 +257,41 @@ class TestGeminiTranslatorMocked(unittest.TestCase):
         with self.assertRaises(ValueError):
             GeminiTranslator("AIzaValidChars123456789012345", model="../bad")
 
+    def test_module_prefix_added_and_sanitized(self) -> None:
+        captured_user_texts: list[str] = []
+        logs: list[str] = []
+
+        def mock_post(
+            url: str, headers: dict[str, str], body_bytes: bytes, timeout: float
+        ) -> HttpPostResponse:
+            _ = (url, headers, timeout)
+            parsed_body = json.loads(body_bytes.decode("utf-8"))
+            captured_user_texts.append(parsed_body["contents"][0]["parts"][0]["text"])
+            return _ok_gemini_response([[0, "奧術諧振"]], prompt_tokens=50, candidates_tokens=20, total_tokens=70)
+
+        translator = GeminiTranslator(
+            "AIzaFakeModTagTestKey1234567890abcdef",
+            batch_size=10,
+            request_interval_seconds=0.0,
+            log_callback=lambda _lvl, msg: logs.append(msg),
+            http_post=mock_post,
+        )
+        translator.translate_entries(
+            {"attr.arcane": "Arcane Resonance"},
+            context={"namespace": "malum\n[evil]"},
+        )
+        translator.translate_entries(
+            {"item.mana": "Mana Gem"},
+            context={"namespace": "botania"},
+        )
+
+        # 驗證模組標註出現在緊湊 JSON 陣列之前且已清洗不安全字元
+        self.assertTrue(captured_user_texts[0].startswith("[所屬模組: malumevil]\n[[0,"))
+        self.assertTrue(captured_user_texts[1].startswith("[所屬模組: botania]\n[[0,"))
+        # 驗證跨模組累計 Token 用量
+        self.assertEqual(translator.total_usage.total_tokens, 140)
+        self.assertTrue(any("[模組 botania]" in line for line in logs))
+
     def test_redact_secrets_masks_header_key(self) -> None:
         masked = redact_secrets("x-goog-api-key: some_secret_token_999")
         self.assertNotIn("some_secret_token_999", masked)

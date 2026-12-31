@@ -7,9 +7,10 @@ import os
 from pathlib import Path
 import sys
 
+from src.config_store import load_settings
 from src.packer import DEFAULT_PACK_DESCRIPTION, load_pack_formats
 from src.pipeline import TranslationPipeline
-from src.translator import DEFAULT_GEMINI_MODEL, GeminiTranslator, MarkerStubTranslator
+from src.translator import GeminiTranslator, MarkerStubTranslator
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -36,8 +37,14 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mc-version",
         type=str,
-        default="1.21.1",
-        help="Minecraft 版本（依據 config/pack_formats.json 決定 pack_format，預設：1.21.1）",
+        default=None,
+        help="Minecraft 版本（依據 config/pack_formats.json 決定 pack_format，未指定時採用本機配置預設值）",
+    )
+    parser.add_argument(
+        "--update",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="啟用更新模式：優先比對並沿用輸出資料夾既有 zh_tw.json 以減少翻譯需求",
     )
     parser.add_argument(
         "--pack-format",
@@ -50,6 +57,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="自訂 pack_formats.json 設定檔路徑",
+    )
+    parser.add_argument(
+        "--settings-config",
+        type=Path,
+        default=None,
+        help="自訂 user_settings.json 設定檔路徑（預設：config/user_settings.json）",
     )
     parser.add_argument(
         "--description",
@@ -66,26 +79,26 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=40,
-        help="翻譯介面每批最大筆數（預設：40）",
+        default=None,
+        help="翻譯介面每批最大筆數（預設沿用 user_settings.json）",
     )
     parser.add_argument(
         "--max-batch-chars",
         type=int,
-        default=3000,
-        help="Gemini API 單批最大字元數（預設：3000）",
+        default=None,
+        help="Gemini API 單批最大字元數（預設沿用 user_settings.json）",
     )
     parser.add_argument(
         "--request-interval",
         type=float,
-        default=4.0,
-        help="Gemini API 批次間等待秒數（預設：4.0）",
+        default=None,
+        help="Gemini API 批次間等待秒數（預設沿用 user_settings.json）",
     )
     parser.add_argument(
         "--gemini-model",
         type=str,
-        default=DEFAULT_GEMINI_MODEL,
-        help=f"Gemini 模型名稱（預設：{DEFAULT_GEMINI_MODEL}）",
+        default=None,
+        help="Gemini 模型名稱（預設沿用 user_settings.json）",
     )
     parser.add_argument(
         "--gemini-api-key-env",
@@ -96,14 +109,14 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--prompt-note",
         type=str,
-        default="",
-        help="補充翻譯任務描述與風格指引（例如：此模組包偏向魔法向，須留意翻譯風格）",
+        default=None,
+        help="補充翻譯任務描述與風格指引（預設沿用 user_settings.json）",
     )
     parser.add_argument(
         "--deduplicate",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="是否啟用跨模組重複字串去重（gemini 模式預設開啟，stub 模式預設關閉）",
+        help="是否啟用模組內重複字串去重（gemini 模式預設依配置，stub 模式預設關閉）",
     )
     parser.add_argument(
         "--marker-prefix",
@@ -152,17 +165,36 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("使用 CLI 模式時必須同時指定 --mods-dir 與 --output-dir。")
 
     try:
+        settings = load_settings(args.settings_config)
+        mc_version = args.mc_version if args.mc_version is not None else settings.mc_version
+        update_mode = settings.update_mode if args.update is None else args.update
+        batch_size = args.batch_size if args.batch_size is not None else settings.api.batch_size
+        max_batch_chars = (
+            args.max_batch_chars if args.max_batch_chars is not None else settings.api.max_batch_chars
+        )
+        request_interval = (
+            args.request_interval
+            if args.request_interval is not None
+            else settings.api.request_interval_seconds
+        )
+        gemini_model = args.gemini_model if args.gemini_model is not None else settings.api.model
+        prompt_note = args.prompt_note if args.prompt_note is not None else settings.api.custom_prompt
+
         pack_format = resolve_pack_format(
-            mc_version=args.mc_version,
+            mc_version=mc_version,
             override_pack_format=args.pack_format,
             config_path=args.pack_formats_config,
         )
-        pipeline = TranslationPipeline()
+        pipeline = TranslationPipeline(
+            ignore_terms=settings.ignore_terms,
+            custom_conversion_rules=settings.custom_conversion_rules,
+        )
         prepared = pipeline.scan_and_prepare(
             mods_dir=args.mods_dir,
             output_dir=args.output_dir,
             pack_format=pack_format,
             description=args.description,
+            update_mode=update_mode,
             build_log_callback=print,
             conversion_log_callback=print,
         )
@@ -182,13 +214,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
             translator = GeminiTranslator(
                 api_key=api_key,
-                model=args.gemini_model,
-                batch_size=args.batch_size,
-                max_batch_chars=args.max_batch_chars,
-                request_interval_seconds=args.request_interval,
-                custom_prompt=args.prompt_note,
+                model=gemini_model,
+                batch_size=batch_size,
+                max_batch_chars=max_batch_chars,
+                request_interval_seconds=request_interval,
+                max_retries=settings.api.max_retries,
+                custom_prompt=prompt_note,
             )
-            deduplicate = True if args.deduplicate is None else args.deduplicate
+            deduplicate = (
+                settings.api.deduplicate_within_mod if args.deduplicate is None else args.deduplicate
+            )
             summary = pipeline.run_translation(
                 prepared=prepared,
                 translator=translator,
@@ -199,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             translator = MarkerStubTranslator(
                 marker_prefix=args.marker_prefix,
-                batch_size=args.batch_size,
+                batch_size=batch_size,
             )
             deduplicate = False if args.deduplicate is None else args.deduplicate
             summary = pipeline.run_translation(

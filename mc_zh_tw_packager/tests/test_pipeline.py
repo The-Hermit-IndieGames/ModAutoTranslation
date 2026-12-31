@@ -327,13 +327,17 @@ class TestPipeline(unittest.TestCase):
         self.assertIn("OpenCCNotAvailableError", conv_log_text)
 
     def test_two_phase_stats_deduplication_and_separate_logs(self) -> None:
-        """驗證兩階段流程、統計計算、跨模組去重與三份獨立紀錄檔。"""
+        """驗證兩階段流程、按模組分開送出、模組內去重與三份獨立紀錄檔。"""
         jar_a = self.mods_dir / "mod_a.jar"
         _create_jar(
             jar_a,
             {
                 "assets/mod_a/lang/en_us.json": json.dumps(
-                    {"ui.ok": "Confirm Action", "item.ore": "Iron Ore"}
+                    {
+                        "ui.ok": "Confirm Action",
+                        "ui.ok_dup": "Confirm Action",  # 同模組內重複
+                        "item.ore": "Iron Ore",
+                    }
                 ),
                 "assets/mod_a/lang/zh_cn.json": json.dumps({"item.ore": "铁矿"}),
             },
@@ -348,7 +352,19 @@ class TestPipeline(unittest.TestCase):
             },
         )
 
-        translator = MarkerStubTranslator(marker_prefix="[TW] ", batch_size=10)
+        class _RecordingTranslator:
+            def __init__(self) -> None:
+                self.calls: list[tuple[dict[str, str] | None, dict[str, str]]] = []
+
+            def translate_entries(
+                self,
+                entries: dict[str, str],
+                context: dict[str, str] | None = None,
+            ) -> dict[str, str]:
+                self.calls.append((dict(context) if context else None, dict(entries)))
+                return {k: f"[TW] {v}" for k, v in entries.items()}
+
+        recorder = _RecordingTranslator()
         pipeline = TranslationPipeline(converter=_StubS2twpConverter())
         prepared = pipeline.scan_and_prepare(
             mods_dir=self.mods_dir,
@@ -358,20 +374,23 @@ class TestPipeline(unittest.TestCase):
 
         stats = prepared.stats
         self.assertEqual(stats.namespace_count, 2)
-        self.assertEqual(stats.total_entries, 3)  # Confirm Action (x2), Close %s
-        self.assertEqual(stats.unique_entries, 2)
+        self.assertEqual(stats.total_entries, 4)  # mod_a: 2, mod_b: 2
+        self.assertEqual(stats.unique_entries, 3)  # mod_a去重後: 1, mod_b: 2
         self.assertEqual(stats.duplicate_entries_saved, 1)
-        self.assertEqual(stats.total_words, 5)  # Confirm Action (2) + Confirm Action (2) + Close (1)
-        self.assertEqual(stats.unique_words, 3)
+        self.assertEqual(stats.total_words, 7)  # Confirm Action (x3=6) + Close (1)
+        self.assertEqual(stats.unique_words, 5)  # mod_a: Confirm Action (2) + mod_b: 3
 
         summary = pipeline.run_translation(
             prepared=prepared,
-            translator=translator,
+            translator=recorder,
             deduplicate=True,
         )
-        # 去重後應只送出 2 筆條目給翻譯器
-        self.assertEqual(len(translator.last_batches), 1)
-        self.assertEqual(len(translator.last_batches[0]), 2)
+        # 驗證按模組分開呼叫（兩次呼叫，各有對應 namespace）且模組內去重生效
+        self.assertEqual(len(recorder.calls), 2)
+        self.assertEqual(recorder.calls[0][0]["namespace"], "mod_a")
+        self.assertEqual(len(recorder.calls[0][1]), 1)
+        self.assertEqual(recorder.calls[1][0]["namespace"], "mod_b")
+        self.assertEqual(len(recorder.calls[1][1]), 2)
 
         out_a = json.loads(
             (self.output_dir / "assets/mod_a/lang/zh_tw.json").read_text(encoding="utf-8")
@@ -381,6 +400,7 @@ class TestPipeline(unittest.TestCase):
         )
         self.assertEqual(out_a["item.ore"], "鐵礦")
         self.assertEqual(out_a["ui.ok"], "[TW] Confirm Action")
+        self.assertEqual(out_a["ui.ok_dup"], "[TW] Confirm Action")
         self.assertEqual(out_b["ui.confirm"], "[TW] Confirm Action")
         self.assertEqual(out_b["ui.close"], "[TW] Close %s")
 
@@ -390,9 +410,70 @@ class TestPipeline(unittest.TestCase):
         trans_log = (self.output_dir / "translation.log").read_text(encoding="utf-8")
         self.assertIn("簡繁轉換完成", conv_log)
         self.assertNotIn("去重後條目=", conv_log)
-        self.assertIn("去重後條目=2", trans_log)
-        self.assertIn("節省 1 筆", trans_log)
-        self.assertEqual(summary.total_patched_entries, 3)
+        self.assertIn("去重後條目=3", trans_log)
+        self.assertIn("按模組分開送出", trans_log)
+        self.assertEqual(summary.total_patched_entries, 4)
+
+    def test_update_mode_reuses_existing_output_and_custom_conversion_rules(self) -> None:
+        """驗證更新模式沿用既有輸出檔、先由模組補缺，並支援自訂簡繁轉換規則與免翻詞彙。"""
+        jar_mod = self.mods_dir / "magic_mod.jar"
+        _create_jar(
+            jar_mod,
+            {
+                "assets/magic_mod/lang/en_us.json": json.dumps(
+                    {
+                        "k.existing": "Old Key",
+                        "k.from_cn": "Mana Power %s",
+                        "k.ignore": "Malum",
+                        "k.need_api": "New Spell",
+                    }
+                ),
+                "assets/magic_mod/lang/zh_cn.json": json.dumps(
+                    {"k.from_cn": "魔力力量 %s"}
+                ),
+            },
+        )
+        # 預先建立輸出資料夾既有 zh_tw.json（模擬前次建置或手動校對成果）
+        existing_file = self.output_dir / "assets/magic_mod/lang/zh_tw.json"
+        existing_file.parent.mkdir(parents=True, exist_ok=True)
+        existing_file.write_text(
+            json.dumps({"k.existing": "手動校對舊譯文"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        pipeline = TranslationPipeline(
+            converter=_StubS2twpConverter(),
+            ignore_terms=["Malum"],
+            custom_conversion_rules={"魔力": "瑪那", "力量": "威能"},
+        )
+        prepared = pipeline.scan_and_prepare(
+            mods_dir=self.mods_dir,
+            output_dir=self.output_dir,
+            pack_format=34,
+            update_mode=True,
+        )
+
+        # k.existing 沿用輸出、k.from_cn 由 jar zh_cn 補回並套用自訂規則、k.ignore 免翻
+        # 最後應僅剩 k.need_api 需要送交翻譯
+        self.assertEqual(prepared.reused_existing_entries, 1)
+        self.assertEqual(prepared.supplemented_from_jar_entries, 1)
+        self.assertEqual(prepared.custom_rule_replacements, 2)
+        self.assertEqual(prepared.stats.total_entries, 1)
+        self.assertEqual(prepared.pending_plans[0].pending_entries[0].key, "k.need_api")
+
+        summary = pipeline.run_translation(
+            prepared=prepared,
+            translator=MarkerStubTranslator(marker_prefix="[API] "),
+        )
+        result_json = json.loads(existing_file.read_text(encoding="utf-8"))
+        self.assertEqual(result_json["k.existing"], "手動校對舊譯文")
+        self.assertEqual(result_json["k.from_cn"], "瑪那威能 %s")
+        self.assertEqual(result_json["k.ignore"], "Malum")
+        self.assertEqual(result_json["k.need_api"], "[API] New Spell")
+        self.assertEqual(summary.reused_existing_entries, 1)
+        self.assertEqual(
+            summary.results[0].status, NamespaceStatus.ST_UPDATE_PATCHED
+        )
 
     def test_skip_translation_exports_untranslated_list(self) -> None:
         """驗證跳過翻譯時保留 5-1/5-2 基礎檔、略過產生全英文 5-3 並匯出未翻譯清單 JSON。"""
