@@ -7,7 +7,7 @@
      並在畫面上呈現預計送出翻譯的條目數（行數）、模組內去重後筆數、單詞數與字元數。
   2. 由使用者選擇「開始翻譯（Gemini API）」（按模組分開送出並標註所屬模組，支援停止取消）
      或「跳過翻譯（輸出待翻清單）」。
-- 配置持久化：API 非機密參數、免翻詞彙、自訂簡繁轉換規則皆保存於專案 `config/user_settings.json`；
+- 配置持久化：API 非機密參數、免翻詞彙、自訂簡繁轉換規則皆保存於應用程式目錄的 `config/user_settings.json`；
   API 金鑰**僅**存放於執行時期記憶體（`tk.StringVar`），絕不寫入任何檔案或紀錄檔。
 - 所有進度與三條獨立紀錄串流（`build.log`、`conversion.log`、`translation.log`）
   皆透過 `queue.Queue` 安全傳回主執行緒更新。

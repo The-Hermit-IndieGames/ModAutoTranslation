@@ -18,9 +18,10 @@ import threading
 import traceback
 from typing import Any
 
+from src.runtime_paths import get_application_dir
 from src.scanner import is_safe_namespace
 
-DEFAULT_PACK_FORMATS_PATH = Path(__file__).resolve().parent.parent / "config" / "pack_formats.json"
+DEFAULT_PACK_FORMATS_PATH = get_application_dir() / "config" / "pack_formats.json"
 DEFAULT_PACK_DESCRIPTION = "Minecraft 模組繁體中文資源包（自動建置）"
 
 # 簡易敏感金鑰遮蔽規則，避免例外訊息或上下文意外將金鑰寫入紀錄檔

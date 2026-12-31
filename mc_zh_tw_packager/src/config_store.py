@@ -1,7 +1,7 @@
 """本機配置持久化模組（儲存 API 非機密參數、免翻詞彙與自訂簡繁轉換規則）。
 
 安全性設計：
-1. 配置檔固定儲存於專案目錄內的 `config/user_settings.json`，不存取系統或使用者家目錄。
+1. 配置檔儲存於專案／可執行檔目錄內的 `config/user_settings.json`，不存取系統或使用者家目錄。
 2. 嚴格禁止寫入或保留任何敏感金鑰欄位（如 `api_key`、`token`、`password`、`secret`），
    儲存與載入時皆會主動過濾並剔除。
 3. 讀取損壞或格式錯誤的配置欄位時安全回退為預設值，避免應用程式無法啟動。
@@ -15,9 +15,10 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
+from src.runtime_paths import get_application_dir
 from src.translator import DEFAULT_GEMINI_MODEL
 
-CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
+CONFIG_DIR = get_application_dir() / "config"
 USER_SETTINGS_FILENAME = "user_settings.json"
 DEFAULT_USER_SETTINGS_PATH = CONFIG_DIR / USER_SETTINGS_FILENAME
 
@@ -248,7 +249,7 @@ def load_settings(config_path: Path | None = None) -> AppSettings:
 
 
 def save_settings(settings: AppSettings, config_path: Path | None = None) -> Path:
-    """將非機密配置以 UTF-8 JSON 安全寫入專案 `config/` 目錄。"""
+    """將非機密配置以 UTF-8 JSON 安全寫入應用程式 `config/` 目錄。"""
     target_path = config_path if config_path is not None else DEFAULT_USER_SETTINGS_PATH
     resolved_target = target_path.resolve()
     resolved_target.parent.mkdir(parents=True, exist_ok=True)

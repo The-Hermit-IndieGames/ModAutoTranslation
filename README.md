@@ -48,6 +48,26 @@ GUI 提供「Gemini API 金鑰頁」與「查詢用量／配額」按鈕（分�
 
 配置預設存放於 `mc_zh_tw_packager/config/user_settings.json`，包含非機密 API 參數、更新模式、Minecraft 版本、免翻詞彙及自訂簡繁轉換規則。API 金鑰只在程式執行期間保留於記憶體，關閉視窗時清除，絕不寫入配置、輸出檔案或紀錄檔。若不希望傳送翻譯資料至雲端，請選擇跳過翻譯。
 
+## 打包為 Windows 可執行檔
+
+可使用 PyInstaller 建立不需要使用者安裝 Python 的資料夾式發佈版本。打包須在目標作業系統上進行；Windows 版本請在 Windows 環境建置。
+
+在 PowerShell 執行：
+
+```powershell
+cd .\mc_zh_tw_packager
+python -m pip install -e ".[packaging]"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+GUI 版本輸出於 `dist/MCZhTwPackager/`。若需要可在終端機顯示 CLI 輸出的版本，執行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Mode cli
+```
+
+CLI 版本輸出於 `dist/MCZhTwPackagerCLI/`。建置腳本會將 `config/` 複製到可執行檔旁；發佈時請保留整個輸出資料夾，不要只分發 `.exe`。打包版會從 `.exe` 所在目錄讀取 `config/pack_formats.json`，並將可修改的設定保存至同目錄的 `config/user_settings.json`。請將程式放在使用者有寫入權限的位置，避免放在唯讀或受系統保護的目錄。
+
 ## 命令列使用
 
 以下範例均在 `mc_zh_tw_packager` 資料夾中執行。掃描、轉換及翻譯（預設為標記 Stub）：

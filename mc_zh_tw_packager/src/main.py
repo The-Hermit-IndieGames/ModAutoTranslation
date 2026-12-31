@@ -149,8 +149,16 @@ def resolve_pack_format(
     return pack_formats[mc_version]
 
 
+def _configure_standard_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     """主入口函式，回傳程序結束碼（0 代表成功）。"""
+    _configure_standard_streams()
     parser = build_argument_parser()
     args = parser.parse_args(argv)
 
