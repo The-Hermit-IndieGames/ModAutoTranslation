@@ -2,6 +2,8 @@
 
 從 Minecraft 模組 `.jar` 唯讀擷取語言檔，檢查繁體中文翻譯完整性、將簡體中文轉為台灣繁體，並產生可使用的資源包。待翻譯項目會先暫存，讓使用者確認統計後再選擇呼叫 Gemini API，或匯出清單供手動處理。
 
+Youtube 操作演示: https://www.youtube.com/watch?v=D7rI3v_uCW8
+
 ## 功能
 
 - 掃描指定資料夾第一層的 `.jar` 檔案，依封存檔內的 `assets/<namespace>/lang/` 路徑辨識語言檔；同一個 `.jar` 可處理多個 namespace。
