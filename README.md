@@ -2,7 +2,7 @@
 
 從 Minecraft 模組 `.jar` 唯讀擷取語言檔，檢查繁體中文翻譯完整性、將簡體中文轉為台灣繁體，並產生可使用的資源包。待翻譯項目會先暫存，讓使用者確認統計後再選擇呼叫 Gemini API，或匯出清單供手動處理。
 
-[![操作演示影片](https://img.youtube.com/vi/影片ID/hqdefault.jpg)](https://www.youtube.com/watch?v=影片ID)
+[![操作演示影片](https://img.youtube.com/vi/D7rI3v_uCW8/hqdefault.jpg)](https://www.youtube.com/watch?v=D7rI3v_uCW8)
 
 ## 功能
 
@@ -17,7 +17,24 @@
 - 可將非機密 API 參數、建置模式、Minecraft 版本、免翻詞彙及自訂簡繁轉換規則保存於本機配置。
 - 分別記錄主流程、簡繁轉換及翻譯／API 用量。
 
-## 環境需求與安裝
+## 下載與執行 Windows 發佈版本（建議）
+
+一般使用者建議直接下載已打包的 Windows 版本，不需要另外安裝 Python。請前往 [GitHub Releases](https://github.com/The-Hermit-IndieGames/ModAutoTranslation/releases/latest)，下載並解壓縮所需版本，保留解壓縮後的完整資料夾及其中檔案。
+
+- **GUI 版**：執行 `MCZhTwPackager.exe`，以圖形介面操作。
+- **CLI 版**：在 PowerShell 執行 `MCZhTwPackagerCLI.exe`，並傳入模組與輸出資料夾路徑，例如：
+
+```powershell
+.\MCZhTwPackagerCLI.exe --mods-dir "C:\Minecraft\mods" --output-dir "C:\Minecraft\resourcepacks\zh_tw" --mc-version 1.21.1
+```
+
+兩個版本都包含相同的建置功能；差別在於 GUI 版直接開啟圖形介面，CLI 版可從終端機執行參數並查看輸出。CLI 版未提供路徑參數時也會啟動 GUI。
+
+## 次要方式：執行原始碼或自行打包
+
+若發佈版本遭系統封鎖、需要在非 Windows 系統執行、或需要檢視／修改原始碼，可改用以下方法。原始碼執行及自行打包需要安裝 Python。
+
+### 環境需求與安裝
 
 - Python 3.10 或更新版本
 - OpenCC 簡繁轉換套件（專案需求檔會安裝）
@@ -31,7 +48,7 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-## 啟動桌面介面
+### 啟動桌面介面（原始碼）
 
 在 `mc_zh_tw_packager` 資料夾中執行：
 
@@ -48,9 +65,9 @@ python -m src.main
 
 GUI 提供「Gemini API 金鑰頁」與「查詢用量／配額」按鈕（分別開啟 [API 金鑰管理](https://aistudio.google.com/apikey) 與 [用量／配額頁](https://aistudio.google.com/rate-limit)），以及開啟本機配置資料夾的按鈕。免翻與自訂簡繁轉換規則可透過設定視窗編輯；API 參數與建置選項可用「儲存配置」保存，也會在掃描、翻譯開始及關閉視窗時自動保存。
 
-配置預設存放於 `mc_zh_tw_packager/config/user_settings.json`，包含非機密 API 參數、更新模式、Minecraft 版本、免翻詞彙及自訂簡繁轉換規則。API 金鑰只在程式執行期間保留於記憶體，關閉視窗時清除，絕不寫入配置、輸出檔案或紀錄檔。若不希望傳送翻譯資料至雲端，請選擇跳過翻譯。
+配置預設存放於應用程式目錄的 `config/user_settings.json`（原始碼執行時為 `mc_zh_tw_packager/config/user_settings.json`；發佈版則位於執行檔旁的 `config` 資料夾），包含非機密 API 參數、更新模式、Minecraft 版本、免翻詞彙及自訂簡繁轉換規則。API 金鑰只在程式執行期間保留於記憶體，關閉視窗時清除，絕不寫入配置、輸出檔案或紀錄檔。若不希望傳送翻譯資料至雲端，請選擇跳過翻譯。
 
-## 打包為 Windows 可執行檔
+### 自行打包為 Windows 可執行檔
 
 可使用 PyInstaller 建立不需要使用者安裝 Python 的資料夾式發佈版本。打包須在目標作業系統上進行；Windows 版本請在 Windows 環境建置。
 
@@ -70,7 +87,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Mode cli
 
 CLI 版本輸出於 `dist/MCZhTwPackagerCLI/`。建置腳本會將 `config/` 複製到可執行檔旁；發佈時請保留整個輸出資料夾，不要只分發 `.exe`。打包版會從 `.exe` 所在目錄讀取 `config/pack_formats.json`，並將可修改的設定保存至同目錄的 `config/user_settings.json`。請將程式放在使用者有寫入權限的位置，避免放在唯讀或受系統保護的目錄。
 
-## 命令列使用
+### 命令列使用（原始碼）
 
 以下範例均在 `mc_zh_tw_packager` 資料夾中執行。掃描、轉換及翻譯（預設為標記 Stub）：
 
