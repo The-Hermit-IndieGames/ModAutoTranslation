@@ -2,7 +2,7 @@
 
 從 Minecraft 模組 `.jar` 唯讀擷取語言檔，檢查繁體中文翻譯完整性、將簡體中文轉為台灣繁體，並產生可使用的資源包。待翻譯項目會先暫存，讓使用者確認統計後再選擇呼叫 Gemini API，或匯出清單供手動處理。
 
-Youtube 操作演示: https://www.youtube.com/watch?v=D7rI3v_uCW8
+[![操作演示影片](https://img.youtube.com/vi/影片ID/hqdefault.jpg)](https://www.youtube.com/watch?v=影片ID)
 
 ## 功能
 
